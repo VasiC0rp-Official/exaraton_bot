@@ -156,7 +156,9 @@ function getPlayers(server) {
 }
 
 async function refreshServer() {
+  const startedAt = Date.now();
   await minecraftServer.get();
+  console.log(`exaroton server.get completed in ${Date.now() - startedAt} ms (status: ${displayStatus(minecraftServer.status)})`);
   return minecraftServer;
 }
 
@@ -450,6 +452,8 @@ async function handleCommand(update) {
 
   const [command, ...args] = message.text.trim().split(/\s+/);
   const normalizedCommand = command.split("@")[0].toLowerCase();
+  const commandStartedAt = Date.now();
+  console.log(`Telegram command ${normalizedCommand} started`);
 
   try {
     switch (normalizedCommand) {
@@ -516,6 +520,8 @@ async function handleCommand(update) {
   } catch (error) {
     console.error("Command failed:", error);
     await sendMessage(message.chat.id, `Ашипка: ${error.message}`);
+  } finally {
+    console.log(`Telegram command ${normalizedCommand} finished in ${Date.now() - commandStartedAt} ms`);
   }
 }
 
@@ -567,6 +573,7 @@ function requestBody(request) {
 }
 
 const server = http.createServer(async (request, response) => {
+  const requestStartedAt = Date.now();
   try {
     const requestPath = new URL(
       request.url ?? "/",
@@ -576,6 +583,7 @@ const server = http.createServer(async (request, response) => {
     if ((request.method === "GET" || request.method === "HEAD") && requestPath === "/health") {
       response.writeHead(200, { "content-type": "text/plain; charset=utf-8" });
       response.end(request.method === "HEAD" ? undefined : "ok");
+      console.log(`HTTP ${request.method} ${requestPath} -> 200 in ${Date.now() - requestStartedAt} ms`);
       return;
     }
 
@@ -592,6 +600,7 @@ const server = http.createServer(async (request, response) => {
       const body = await requestBody(request);
       response.writeHead(200, { "content-type": "text/plain" });
       response.end("ok");
+      console.log(`Telegram webhook accepted in ${Date.now() - requestStartedAt} ms`);
 
       if (body) {
         void handleCommand(JSON.parse(body)).catch((error) => {
