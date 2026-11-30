@@ -214,16 +214,20 @@ async function broadcastToAllowedUsers(text) {
 
 function attachStatusWatcher(initialStatus) {
   let lastStatus = initialStatus;
+  let hasStatusBaseline = Number.isInteger(initialStatus);
 
   minecraftServer.on("status", async (server) => {
     try {
       const currentStatus = server?.status;
-      const justBecameOnline =
-        currentStatus === ONLINE_STATUS && lastStatus !== ONLINE_STATUS;
+      if (!Number.isInteger(currentStatus)) return;
 
-      if (currentStatus !== undefined) {
-        lastStatus = currentStatus;
-      }
+      const justBecameOnline =
+        hasStatusBaseline &&
+        currentStatus === ONLINE_STATUS &&
+        lastStatus !== ONLINE_STATUS;
+
+      lastStatus = currentStatus;
+      hasStatusBaseline = true;
 
       if (justBecameOnline) {
         await broadcastToAllowedUsers("Сервер запущен.");
@@ -621,17 +625,35 @@ const server = http.createServer(async (request, response) => {
 
 server.listen(Number(PORT), "0.0.0.0", async () => {
   console.log(`Bot server is listening on port ${PORT}`);
+
+  const exarotonWebsocket = minecraftServer.getWebsocketClient();
+  exarotonWebsocket.reconnectTimeout = 15_000;
+  exarotonWebsocket.on("error", (error) => {
+    console.error("exaroton WebSocket error; automatic reconnect is enabled:", error.message);
+  });
+
   try {
     await configureTelegram();
   } catch (error) {
     console.error("Telegram configuration failed:", error);
   }
+
+  let initialStatus;
   try {
     const initialServer = await refreshServer();
-    attachStatusWatcher(initialServer.status);
-    await minecraftServer.subscribe();
-    console.log(`Status watcher attached (initial: ${displayStatus(initialServer.status)})`);
+    initialStatus = initialServer.status;
   } catch (error) {
-    console.error("Status watcher initialization failed:", error);
+    console.error("Initial exaroton status request failed; continuing with the WebSocket watcher:", error);
+  }
+
+  attachStatusWatcher(initialStatus);
+  try {
+    minecraftServer.subscribe();
+    const initialDescription = Number.isInteger(initialStatus)
+      ? displayStatus(initialStatus)
+      : "waiting for first status event";
+    console.log(`Status watcher attached (initial: ${initialDescription})`);
+  } catch (error) {
+    console.error("Status WebSocket subscription failed:", error);
   }
 });
