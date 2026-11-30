@@ -1,4 +1,5 @@
 import "dotenv/config";
+import { randomUUID } from "node:crypto";
 import http from "node:http";
 import { Client } from "exaroton";
 
@@ -12,6 +13,7 @@ const {
   PORT = "10000",
   ALLOWED_TELEGRAM_IDS = ""
 } = process.env;
+const processInstanceId = randomUUID().slice(0, 8);
 
 const requiredVariables = [
   "TELEGRAM_BOT_TOKEN",
@@ -158,7 +160,11 @@ function getPlayers(server) {
 async function refreshServer() {
   const startedAt = Date.now();
   await minecraftServer.get();
-  console.log(`exaroton server.get completed in ${Date.now() - startedAt} ms (status: ${displayStatus(minecraftServer.status)})`);
+  console.log(
+    `exaroton server.get completed in ${Date.now() - startedAt} ms ` +
+    `(configuredId: ${EXAROTON_SERVER_ID}, responseId: ${minecraftServer.id}, ` +
+    `name: ${minecraftServer.name}, status: ${displayStatus(minecraftServer.status)})`
+  );
   return minecraftServer;
 }
 
@@ -604,7 +610,11 @@ const server = http.createServer(async (request, response) => {
       const body = await requestBody(request);
       response.writeHead(200, { "content-type": "text/plain" });
       response.end("ok");
-      console.log(`Telegram webhook accepted in ${Date.now() - requestStartedAt} ms`);
+      console.log(
+        `Telegram webhook accepted in ${Date.now() - requestStartedAt} ms ` +
+        `(process: ${processInstanceId}, configuredServerId: ${EXAROTON_SERVER_ID}, ` +
+        `host: ${request.headers.host ?? "unknown"})`
+      );
 
       if (body) {
         void handleCommand(JSON.parse(body)).catch((error) => {
@@ -624,7 +634,11 @@ const server = http.createServer(async (request, response) => {
 });
 
 server.listen(Number(PORT), "0.0.0.0", async () => {
-  console.log(`Bot server is listening on port ${PORT}`);
+  console.log(
+    `Bot server is listening on port ${PORT} ` +
+    `(process: ${processInstanceId}, configuredServerId: ${EXAROTON_SERVER_ID}, ` +
+    `publicUrl: ${PUBLIC_URL ?? "unset"})`
+  );
 
   const exarotonWebsocket = minecraftServer.getWebsocketClient();
   exarotonWebsocket.reconnectTimeout = 15_000;
