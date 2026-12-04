@@ -18,15 +18,17 @@ Telegram bot for managing one exaroton Minecraft server.
 - `/command <minecraft command>` — legacy command format
 - `/help` — show the command list
 
-All commands are restricted to the Telegram IDs in `ALLOWED_TELEGRAM_IDS`.
+In private chats, IDs in `ALLOWED_TELEGRAM_IDS` can use all bot commands. Other private users are denied access. In groups and supergroups, every participant can use only `/status`, `/credits`, `/chat`, `/chat_on`, and `/chat_off`; administrative commands and Minecraft console commands are denied there, even for the owner.
 
 `/chat_on` subscribes to exaroton's console WebSocket and batches player messages plus messages in the `[Server] ...` format before sending them to Telegram. `/chat` reads those messages from the server log; other system messages remain available through `/logs`. The live subscription is kept in memory and must be enabled again after a Render restart.
 
-`ALLOWED_TELEGRAM_IDS` is a comma-separated list of Telegram user IDs. For example, `1534687734,987654321` allows both users; spaces around commas are ignored. The value must contain at least one ID.
+`ALLOWED_TELEGRAM_IDS` is a comma-separated list of Telegram user IDs allowed to use the bot in private chats. For example, `1534687734,987654321` allows both users; spaces around commas are ignored. The value must contain at least one ID.
+
+`TELEGRAM_GROUP_CHAT_IDS` is an optional comma-separated list of group or supergroup chat IDs that should receive server-start notifications. When the bot is added to a group, it logs that group's chat ID and immediately includes it for notifications in memory. Add the ID to this variable in Render to keep notifications enabled after service restarts; Render's free service does not provide persistent local storage.
 
 ## Server status notifications
 
-When exaroton reports a transition from a non-online status to online, the bot sends the same message once to every ID in `ALLOWED_TELEGRAM_IDS`, regardless of how the server was started. Repeated online status updates do not send more messages. If the bot starts while the server is already online, that initial status does not trigger a notification:
+When exaroton reports a transition from a non-online status to online, the bot sends the same message once to every owner in `ALLOWED_TELEGRAM_IDS` and every group in `TELEGRAM_GROUP_CHAT_IDS` (plus groups detected during the current process), regardless of how the server was started. Repeated online status updates do not send more messages. If the bot starts while the server is already online, that initial status does not trigger a notification:
 
 - `Сервер запущен.`
 

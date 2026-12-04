@@ -11,7 +11,8 @@ const {
   WEBHOOK_PATH = "/telegram/webhook",
   TELEGRAM_WEBHOOK_SECRET,
   PORT = "10000",
-  ALLOWED_TELEGRAM_IDS = ""
+  ALLOWED_TELEGRAM_IDS = "",
+  TELEGRAM_GROUP_CHAT_IDS = ""
 } = process.env;
 const processInstanceId = randomUUID().slice(0, 8);
 
@@ -33,6 +34,20 @@ const allowedTelegramIds = new Set(
     .map((id) => id.trim())
     .filter(Boolean)
 );
+const configuredGroupChatIds = new Set(
+  TELEGRAM_GROUP_CHAT_IDS
+    .split(",")
+    .map((id) => id.trim())
+    .filter(Boolean)
+);
+const discoveredGroupChatIds = new Set();
+const groupCommands = new Set([
+  "/status",
+  "/credits",
+  "/chat",
+  "/chat_on",
+  "/chat_off"
+]);
 
 if (allowedTelegramIds.size === 0) {
   throw new Error("ALLOWED_TELEGRAM_IDS must contain at least one Telegram user ID");
@@ -91,6 +106,25 @@ const helpText = [
   "/help — показать эту справку"
 ].join("\n");
 
+const groupBotCommands = [
+  { command: "status", description: "Статус сервера и игроки" },
+  { command: "credits", description: "Баланс кредитов exaroton" },
+  { command: "chat", description: "Последние сообщения игроков" },
+  { command: "chat_on", description: "Включить поток чата" },
+  { command: "chat_off", description: "Выключить поток чата" }
+];
+
+const ownerBotCommands = [
+  ...groupBotCommands,
+  { command: "server_start", description: "Запустить сервер" },
+  { command: "server_restart", description: "Перезапустить сервер" },
+  { command: "server_stop", description: "Остановить сервер" },
+  { command: "players", description: "Игроки онлайн" },
+  { command: "logs", description: "Последние строки лога" },
+  { command: "command", description: "Команда Minecraft (старый формат)" },
+  { command: "help", description: "Список команд" }
+];
+
 function normalizePath(path) {
   if (!path.startsWith("/")) return `/${path}`;
   return path;
@@ -142,9 +176,12 @@ async function creditsText() {
   return `На балансе exaroton осталось кредитов: ${result.data.credits}`;
 }
 
-function isAllowed(update) {
-  const userId = update.message?.from?.id;
-  return userId !== undefined && allowedTelegramIds.has(String(userId));
+function notificationChatIds() {
+  return new Set([
+    ...allowedTelegramIds,
+    ...configuredGroupChatIds,
+    ...discoveredGroupChatIds
+  ]);
 }
 
 function displayStatus(status) {
@@ -210,7 +247,7 @@ function runServerAction(action) {
 
 async function broadcastToAllowedUsers(text) {
   await Promise.allSettled(
-    [...allowedTelegramIds].map((chatId) =>
+    [...notificationChatIds()].map((chatId) =>
       sendMessage(chatId, text).catch((error) => {
         console.error(`Status notification failed for ${chatId}:`, error);
       })
@@ -455,13 +492,33 @@ async function handleCommand(update) {
   const message = update.message;
   if (!message?.text) return;
 
-  if (!isAllowed(update)) {
+  const chatId = String(message.chat.id);
+  const chatType = message.chat.type;
+  const isGroup = chatType === "group" || chatType === "supergroup";
+  if (isGroup && !message.text.trim().startsWith("/")) return;
+
+  const [command, ...args] = message.text.trim().split(/\s+/);
+  const normalizedCommand = command.split("@")[0].toLowerCase();
+
+  if (isGroup) {
+    discoveredGroupChatIds.add(chatId);
+    console.log(`Telegram group message from chat ${chatId}`);
+
+    if (!groupCommands.has(normalizedCommand)) {
+      await sendMessage(
+        chatId,
+        "В группе доступны только /status, /credits, /chat, /chat_on и /chat_off. Остальные команды доступны владельцу в личке."
+      );
+      return;
+    }
+  } else if (
+    chatType !== "private" ||
+    !allowedTelegramIds.has(String(message.from?.id))
+  ) {
     await sendMessage(message.chat.id, "А у тебя нет доступа к этому боту. Сосамба не плакамба!");
     return;
   }
 
-  const [command, ...args] = message.text.trim().split(/\s+/);
-  const normalizedCommand = command.split("@")[0].toLowerCase();
   const commandStartedAt = Date.now();
   console.log(`Telegram command ${normalizedCommand} started`);
 
@@ -535,23 +592,60 @@ async function handleCommand(update) {
   }
 }
 
+function handleMyChatMember(update) {
+  const membership = update.my_chat_member;
+  const chat = membership?.chat;
+  if (chat?.type !== "group" && chat?.type !== "supergroup") return;
+
+  const newMember = membership.new_chat_member;
+  const isMember =
+    newMember?.status === "member" ||
+    newMember?.status === "administrator" ||
+    (newMember?.status === "restricted" && newMember.is_member === true);
+
+  const chatId = String(chat.id);
+  if (isMember) {
+    discoveredGroupChatIds.add(chatId);
+    console.log(
+      `Bot added to Telegram group ${chatId}; add this ID to TELEGRAM_GROUP_CHAT_IDS to keep notifications after restarts.`
+    );
+  } else {
+    discoveredGroupChatIds.delete(chatId);
+    console.log(`Bot removed from Telegram group ${chatId}; group notifications disabled.`);
+  }
+}
+
+async function handleUpdate(update) {
+  if (update.my_chat_member) {
+    handleMyChatMember(update);
+    return;
+  }
+
+  await handleCommand(update);
+}
+
+async function configureCommandMenu(commands, scope, label) {
+  try {
+    await telegram("setMyCommands", { commands, scope });
+  } catch (error) {
+    console.error(`Telegram command menu setup failed for ${label}:`, error.message);
+  }
+}
+
 async function configureTelegram() {
-  await telegram("setMyCommands", {
-    commands: [
-      { command: "status", description: "Статус сервера" },
-      { command: "server_start", description: "Запустить сервер" },
-      { command: "server_restart", description: "Перезапустить сервер" },
-      { command: "server_stop", description: "Остановить сервер" },
-      { command: "players", description: "Игроки онлайн" },
-      { command: "credits", description: "Баланс кредитов exaroton" },
-      { command: "logs", description: "Последние логи" },
-      { command: "chat", description: "Последние сообщения игроков" },
-      { command: "chat_on", description: "Включить поток чата" },
-      { command: "chat_off", description: "Выключить поток чата" },
-      { command: "command", description: "Команда Minecraft (старый формат)" },
-      { command: "help", description: "Список команд" }
-    ]
-  });
+  await configureCommandMenu(groupBotCommands, undefined, "default scope");
+  await configureCommandMenu(
+    groupBotCommands,
+    { type: "all_group_chats" },
+    "all groups"
+  );
+  for (const ownerId of allowedTelegramIds) {
+    await configureCommandMenu(
+      ownerBotCommands,
+      { type: "chat", chat_id: Number(ownerId) },
+      `private chat ${ownerId}`
+    );
+  }
 
   const webhookUrl = publicWebhookUrl();
   if (!webhookUrl) {
@@ -561,7 +655,7 @@ async function configureTelegram() {
 
   const webhookOptions = {
     url: webhookUrl,
-    allowed_updates: ["message"]
+    allowed_updates: ["message", "my_chat_member"]
   };
 
   if (TELEGRAM_WEBHOOK_SECRET) {
@@ -617,7 +711,7 @@ const server = http.createServer(async (request, response) => {
       );
 
       if (body) {
-        void handleCommand(JSON.parse(body)).catch((error) => {
+        void handleUpdate(JSON.parse(body)).catch((error) => {
           console.error("Update failed:", error);
         });
       }
