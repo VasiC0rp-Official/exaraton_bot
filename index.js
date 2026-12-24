@@ -80,7 +80,7 @@ const STOP_WAIT_TIMEOUT_MS = 10 * 60 * 1000;
 const START_REQUEST_GRACE_MS = 90 * 1000;
 const MAX_DELAYED_RESTART_SECONDS = Math.floor(2_147_483_647 / 1000);
 const RESTART_COUNTDOWN_MARKER = "[BOT-RESTART-COUNTDOWN]";
-const RESTART_COUNTDOWN_MILESTONES = [3600, 1800, 600, 300, 120, 60, 30, 10, 5, 4, 3, 2, 1];
+const RESTART_COUNTDOWN_MILESTONES = [3600, 1800, 600, 300, 120, 60, 30];
 
 let serverActionQueue = Promise.resolve();
 let pendingStop = null;
@@ -92,6 +92,7 @@ let delayedRestartSchedule = null;
 // Groups listed in the environment start with the regular live chat enabled.
 const liveChatSubscribers = new Set(configuredGroupChatIds);
 let consoleSubscriptionNeedsRefresh = true;
+const recentPlayerPresence = new Map();
 let liveChatBuffer = [];
 let liveChatFlushTimer = null;
 
@@ -284,9 +285,13 @@ async function broadcastToAllowedUsers(text) {
   );
 }
 
-function attachStatusWatcher(initialStatus) {
+function attachStatusWatcher(initialStatus, initialPlayerNames = null) {
   let lastStatus = initialStatus;
   let hasStatusBaseline = Number.isInteger(initialStatus);
+  let lastPlayerNames = new Set(Array.isArray(initialPlayerNames)
+    ? initialPlayerNames.map((player) => typeof player === "string" ? player : player?.name).filter(Boolean)
+    : []);
+  let hasPlayerBaseline = Array.isArray(initialPlayerNames);
 
   minecraftServer.on("status", async (server) => {
     try {
@@ -303,6 +308,28 @@ function attachStatusWatcher(initialStatus) {
 
       // A status event is also emitted as the websocket becomes active again.
       ensureConsoleSubscription("status event", justBecameOnline);
+
+      const playerList = server?.players?.list;
+      if (currentStatus === ONLINE_STATUS && Array.isArray(playerList)) {
+        const currentPlayerNames = new Set(playerList
+          .map((player) => typeof player === "string" ? player : player?.name)
+          .filter(Boolean));
+
+        if (hasPlayerBaseline) {
+          for (const name of currentPlayerNames) {
+            if (!lastPlayerNames.has(name)) notifyPlayerPresence(name, true);
+          }
+          for (const name of lastPlayerNames) {
+            if (!currentPlayerNames.has(name)) notifyPlayerPresence(name, false);
+          }
+        }
+
+        lastPlayerNames = currentPlayerNames;
+        hasPlayerBaseline = true;
+      } else if (currentStatus !== ONLINE_STATUS) {
+        lastPlayerNames = new Set();
+        hasPlayerBaseline = true;
+      }
 
       if (justBecameOnline) {
         await broadcastToAllowedUsers("Сервер запущен.");
@@ -363,24 +390,38 @@ async function delayedRestart(seconds, chatId) {
 
     await announceRestartCountdown(seconds);
     clearDelayedRestart();
-    const schedule = { timers: [], chatId, deadline: Date.now() + seconds * 1000 };
+    const schedule = {
+      timers: [],
+      chatId,
+      deadline: Date.now() + seconds * 1000,
+      announcementChain: Promise.resolve()
+    };
     delayedRestartSchedule = schedule;
 
-    const milestones = RESTART_COUNTDOWN_MILESTONES.filter((value) => value < seconds);
+    const lastTenSeconds = Array.from(
+      { length: Math.min(10, seconds - 1) },
+      (_, index) => index + 1
+    );
+    const milestones = [...new Set([
+      ...RESTART_COUNTDOWN_MILESTONES.filter((value) => value < seconds),
+      ...lastTenSeconds
+    ])].sort((a, b) => b - a);
     for (const milestone of milestones) {
       const timer = setTimeout(async () => {
         if (delayedRestartSchedule !== schedule) return;
-        try {
-          await announceRestartCountdown(milestone);
-        } catch (error) {
+        schedule.announcementChain = schedule.announcementChain.then(
+          () => announceRestartCountdown(milestone)
+        ).catch((error) => {
           console.error(`Restart countdown announcement failed (${milestone}s):`, error);
-        }
+        });
       }, (seconds - milestone) * 1000);
       schedule.timers.push(timer);
     }
 
     const finalTimer = setTimeout(() => {
       void runServerAction(async () => {
+        if (delayedRestartSchedule !== schedule) return;
+        await schedule.announcementChain;
         if (delayedRestartSchedule !== schedule) return;
         delayedRestartSchedule = null;
         const current = await refreshServer();
@@ -389,10 +430,12 @@ async function delayedRestart(seconds, chatId) {
           return;
         }
         await minecraftServer.restart();
-        await sendMessage(chatId, "Отсчёт завершён: команда перезапуска отправлена.");
+        sendMessage(chatId, "Отсчёт завершён: команда перезапуска отправлена.")
+          .catch((error) => console.error("Restart succeeded, but Telegram confirmation failed:", error));
       }).catch((error) => {
-        console.error("Delayed restart failed:", error);
-        void sendMessage(chatId, `Отложенный перезапуск не выполнен: ${error.message}`);
+        console.error("Delayed restart action failed:", error);
+        void sendMessage(chatId, `Не удалось отправить команду перезапуска: ${error.message}`)
+          .catch((telegramError) => console.error("Could not report delayed restart failure to Telegram:", telegramError));
       });
     }, seconds * 1000);
     schedule.timers.push(finalTimer);
@@ -548,14 +591,45 @@ function formatChatLine(line) {
 }
 
 function formatPlayerPresence(line) {
+  const presence = parsePlayerPresence(line);
+  if (!presence) return null;
+  return presence.joined
+    ? `🚪 ${presence.name} присоединился к игре`
+    : `🚪 ${presence.name} покинул игру`;
+}
+
+function parsePlayerPresence(line) {
   const cleanLine = cleanConsoleLine(line);
-  const joinedMatch = cleanLine.match(/(?:^|\]\s*)([A-Za-z0-9_]{1,16}) joined the game\s*$/i);
-  if (joinedMatch) return `🚪 ${joinedMatch[1]} присоединился к игре`;
+  const match = cleanLine.match(/(?:^|[^A-Za-z0-9_])([A-Za-z0-9_]{1,16})\s+(joined|left) the game\s*$/i);
+  if (!match) return null;
+  return { name: match[1], joined: match[2].toLowerCase() === "joined" };
+}
 
-  const leftMatch = cleanLine.match(/(?:^|\]\s*)([A-Za-z0-9_]{1,16}) left the game\s*$/i);
-  if (leftMatch) return `🚪 ${leftMatch[1]} покинул игру`;
+function notifyPlayerPresence(name, joined) {
+  const now = Date.now();
+  for (const [key, timestamp] of recentPlayerPresence) {
+    if (now - timestamp > 60_000) recentPlayerPresence.delete(key);
+  }
+  const key = `${name.toLowerCase()}:${joined ? "joined" : "left"}`;
+  const lastSentAt = recentPlayerPresence.get(key) ?? 0;
+  if (now - lastSentAt < 30_000) return;
+  recentPlayerPresence.set(key, now);
 
-  return null;
+  const message = joined
+    ? `🚪 ${name} присоединился к игре`
+    : `🚪 ${name} покинул игру`;
+  const groupIds = [...groupChatIds()];
+  console.log(`Player presence detected (${joined ? "joined" : "left"}: ${name}, groupTargets: ${groupIds.length})`);
+  if (groupIds.length === 0) return;
+
+  void Promise.allSettled(groupIds.map((chatId) => sendMessage(chatId, message)))
+    .then((results) => {
+      for (const result of results) {
+        if (result.status === "rejected") {
+          console.error(`Player presence notification failed for ${name}:`, result.reason);
+        }
+      }
+    });
 }
 
 async function chatRecentText() {
@@ -583,19 +657,9 @@ async function flushLiveChat() {
 
 function queueLiveConsoleLine(data) {
   const line = data?.line ?? data?.rawLine;
-  const presence = formatPlayerPresence(line);
+  const presence = parsePlayerPresence(line);
   if (presence) {
-    const groupIds = [...groupChatIds()];
-    if (groupIds.length > 0) {
-      void Promise.allSettled(groupIds.map((chatId) => sendMessage(chatId, presence)))
-        .then((results) => {
-          for (const result of results) {
-            if (result.status === "rejected") {
-              console.error("Player presence notification failed:", result.reason);
-            }
-          }
-        });
-    }
+    notifyPlayerPresence(presence.name, presence.joined);
     return;
   }
 
@@ -914,15 +978,15 @@ server.listen(Number(PORT), "0.0.0.0", async () => {
     console.error("Telegram configuration failed:", error);
   }
 
-  let initialStatus;
+  let initialServer;
   try {
-    const initialServer = await refreshServer();
-    initialStatus = initialServer.status;
+    initialServer = await refreshServer();
   } catch (error) {
     console.error("Initial exaroton status request failed; continuing with the WebSocket watcher:", error);
   }
 
-  attachStatusWatcher(initialStatus);
+  const initialStatus = initialServer?.status;
+  attachStatusWatcher(initialStatus, initialServer?.players?.list);
   try {
     minecraftServer.subscribe();
     ensureConsoleSubscription("process startup");
