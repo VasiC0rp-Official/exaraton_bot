@@ -78,16 +78,16 @@ const WAIT_FOR_ONLINE_STATUSES = new Set([2, 4, 5, 6, 8, 10]);
 const STOP_POLL_INTERVAL_MS = 5000;
 const STOP_WAIT_TIMEOUT_MS = 10 * 60 * 1000;
 const START_REQUEST_GRACE_MS = 90 * 1000;
-const MAX_DELAYED_RESTART_SECONDS = Math.floor(2_147_483_647 / 1000);
-const RESTART_COUNTDOWN_MARKER = "[BOT-RESTART-COUNTDOWN]";
-const RESTART_COUNTDOWN_MILESTONES = [3600, 1800, 600, 300, 120, 60, 30];
+const MAX_DELAYED_ACTION_SECONDS = Math.floor(2_147_483_647 / 1000);
+const SERVER_COUNTDOWN_MARKER = "[BOT-SERVER-COUNTDOWN]";
+const SERVER_COUNTDOWN_MILESTONES = [3600, 1800, 600, 300, 120, 60, 30];
 
 let serverActionQueue = Promise.resolve();
 let pendingStop = null;
 let stopPollTimer = null;
 let stopRequestVersion = 0;
 let lastStartRequestAt = 0;
-let delayedRestartSchedule = null;
+let delayedServerActionSchedule = null;
 
 // Groups listed in the environment start with the regular live chat enabled.
 const liveChatSubscribers = new Set(configuredGroupChatIds);
@@ -102,6 +102,7 @@ const helpText = [
   "/server_start — запустить сервер",
   "/server_restart — перезапустить сервер",
   "/delayed_restart <секунды> — перезапустить сервер с отсчётом (0 отменяет таймер)",
+  "/delayed_stop <секунды> — остановить сервер с отсчётом (0 отменяет таймер)",
   "/server_stop — остановить сервер",
   "/players — показать игроков онлайн",
   "/credits — проверить баланс кредитов exaroton",
@@ -127,6 +128,7 @@ const ownerBotCommands = [
   { command: "server_start", description: "Запустить сервер" },
   { command: "server_restart", description: "Перезапустить сервер" },
   { command: "delayed_restart", description: "Перезапуск с обратным отсчётом" },
+  { command: "delayed_stop", description: "Остановка с обратным отсчётом" },
   { command: "server_stop", description: "Остановить сервер" },
   { command: "players", description: "Игроки онлайн" },
   { command: "logs", description: "Последние строки лога" },
@@ -349,10 +351,11 @@ function cancelPendingStop() {
   }
 }
 
-function clearDelayedRestart() {
-  if (!delayedRestartSchedule) return false;
-  for (const timer of delayedRestartSchedule.timers) clearTimeout(timer);
-  delayedRestartSchedule = null;
+function clearDelayedServerAction(action = null) {
+  if (!delayedServerActionSchedule) return false;
+  if (action && delayedServerActionSchedule.action !== action) return false;
+  for (const timer of delayedServerActionSchedule.timers) clearTimeout(timer);
+  delayedServerActionSchedule = null;
   return true;
 }
 
@@ -365,54 +368,74 @@ function countdownText(seconds) {
   return `${seconds} сек.`;
 }
 
-async function announceRestartCountdown(seconds) {
+async function announceServerActionCountdown(action, seconds) {
+  const actionText = action === "restart" ? "Перезапуск" : "Остановка";
   await minecraftServer.executeCommand(
-    `say ${RESTART_COUNTDOWN_MARKER} Перезапуск сервера через ${countdownText(seconds)}.`
+    `say ${SERVER_COUNTDOWN_MARKER} ${actionText} сервера через ${countdownText(seconds)}.`
   );
 }
 
-async function delayedRestart(seconds, chatId) {
-  if (!Number.isSafeInteger(seconds) || seconds < 0 || seconds > MAX_DELAYED_RESTART_SECONDS) {
-    return `Укажи целое число секунд от 0 до ${MAX_DELAYED_RESTART_SECONDS}.`;
+async function delayedServerAction(action, seconds, chatId) {
+  const actionObject = action === "restart" ? "перезапуск" : "остановку";
+  const cancellationText = action === "restart"
+    ? "Отложенный перезапуск отменён."
+    : "Отложенная остановка отменена.";
+  const commandName = action === "restart" ? "/delayed_restart" : "/delayed_stop";
+  if (!Number.isSafeInteger(seconds) || seconds < 0 || seconds > MAX_DELAYED_ACTION_SECONDS) {
+    return `Укажи целое число секунд от 0 до ${MAX_DELAYED_ACTION_SECONDS}.`;
   }
 
   if (seconds === 0) {
-    return clearDelayedRestart()
-      ? "Отложенный перезапуск отменён."
-      : "Отложенного перезапуска нет.";
+    if (clearDelayedServerAction(action)) return cancellationText;
+    if (delayedServerActionSchedule) {
+      const existingText = delayedServerActionSchedule.action === "restart"
+        ? "запланирован перезапуск"
+        : "запланирована остановка";
+      return `Сейчас ${existingText}; команда отмены должна соответствовать действию.`;
+    }
+    return action === "restart" ? "Отложенного перезапуска нет." : "Отложенной остановки нет.";
   }
 
   return runServerAction(async () => {
-    const server = await refreshServer();
-    if (server.status !== ONLINE_STATUS) {
-      return `Запланировать перезапуск нельзя: сервер сейчас ${displayStatus(server.status)}.`;
+    if (delayedServerActionSchedule && delayedServerActionSchedule.action !== action) {
+      const existingText = delayedServerActionSchedule.action === "restart"
+        ? "запланирован перезапуск"
+        : "запланирована остановка";
+      const existingCommand = delayedServerActionSchedule.action === "restart" ? "/delayed_restart 0" : "/delayed_stop 0";
+      return `Уже ${existingText}. Сначала отмени её командой ${existingCommand}.`;
     }
 
-    await announceRestartCountdown(seconds);
-    clearDelayedRestart();
+    const server = await refreshServer();
+    if (server.status !== ONLINE_STATUS) {
+      return `Запланировать ${actionObject} нельзя: сервер сейчас ${displayStatus(server.status)}.`;
+    }
+
+    await announceServerActionCountdown(action, seconds);
+    clearDelayedServerAction(action);
     const schedule = {
       timers: [],
+      action,
       chatId,
       deadline: Date.now() + seconds * 1000,
       announcementChain: Promise.resolve()
     };
-    delayedRestartSchedule = schedule;
+    delayedServerActionSchedule = schedule;
 
     const lastTenSeconds = Array.from(
       { length: Math.min(10, seconds - 1) },
       (_, index) => index + 1
     );
     const milestones = [...new Set([
-      ...RESTART_COUNTDOWN_MILESTONES.filter((value) => value < seconds),
+      ...SERVER_COUNTDOWN_MILESTONES.filter((value) => value < seconds),
       ...lastTenSeconds
     ])].sort((a, b) => b - a);
     for (const milestone of milestones) {
       const timer = setTimeout(async () => {
-        if (delayedRestartSchedule !== schedule) return;
+        if (delayedServerActionSchedule !== schedule) return;
         schedule.announcementChain = schedule.announcementChain.then(
-          () => announceRestartCountdown(milestone)
+          () => announceServerActionCountdown(action, milestone)
         ).catch((error) => {
-          console.error(`Restart countdown announcement failed (${milestone}s):`, error);
+          console.error(`Delayed ${action} countdown announcement failed (${milestone}s):`, error);
         });
       }, (seconds - milestone) * 1000);
       schedule.timers.push(timer);
@@ -420,27 +443,31 @@ async function delayedRestart(seconds, chatId) {
 
     const finalTimer = setTimeout(() => {
       void runServerAction(async () => {
-        if (delayedRestartSchedule !== schedule) return;
+        if (delayedServerActionSchedule !== schedule) return;
         await schedule.announcementChain;
-        if (delayedRestartSchedule !== schedule) return;
-        delayedRestartSchedule = null;
+        if (delayedServerActionSchedule !== schedule) return;
+        delayedServerActionSchedule = null;
         const current = await refreshServer();
         if (current.status !== ONLINE_STATUS) {
-          await sendMessage(chatId, `Отложенный перезапуск отменён: сервер стал ${displayStatus(current.status)}.`);
+          await sendMessage(chatId, `${cancellationText.slice(0, -1)}: сервер стал ${displayStatus(current.status)}.`);
           return;
         }
-        await minecraftServer.restart();
-        sendMessage(chatId, "Отсчёт завершён: команда перезапуска отправлена.")
-          .catch((error) => console.error("Restart succeeded, but Telegram confirmation failed:", error));
+        if (action === "restart") await minecraftServer.restart();
+        else await minecraftServer.stop();
+        sendMessage(chatId, `Отсчёт завершён: команда на ${actionObject} сервера отправлена.`)
+          .catch((error) => console.error(`Server ${action} succeeded, but Telegram confirmation failed:`, error));
       }).catch((error) => {
-        console.error("Delayed restart action failed:", error);
-        void sendMessage(chatId, `Не удалось отправить команду перезапуска: ${error.message}`)
-          .catch((telegramError) => console.error("Could not report delayed restart failure to Telegram:", telegramError));
+        console.error(`Delayed server ${action} action failed:`, error);
+        void sendMessage(chatId, `Не удалось отправить команду на ${actionObject} сервера: ${error.message}`)
+          .catch((telegramError) => console.error(`Could not report delayed ${action} failure to Telegram:`, telegramError));
       });
     }, seconds * 1000);
     schedule.timers.push(finalTimer);
 
-    return `Перезапуск запланирован через ${countdownText(seconds)}. Отменить: /delayed_restart 0.`;
+    const scheduledText = action === "restart"
+      ? "Перезапуск сервера запланирован"
+      : "Остановка сервера запланирована";
+    return `${scheduledText} через ${countdownText(seconds)}. Отменить: ${commandName} 0.`;
   });
 }
 
@@ -502,7 +529,7 @@ function scheduleDeferredStop() {
 
 async function startServer() {
   return runServerAction(async () => {
-    clearDelayedRestart();
+    clearDelayedServerAction();
     cancelPendingStop();
     const server = await refreshServer();
 
@@ -518,7 +545,7 @@ async function startServer() {
 
 async function restartServer() {
   return runServerAction(async () => {
-    clearDelayedRestart();
+    clearDelayedServerAction();
     cancelPendingStop();
     const server = await refreshServer();
 
@@ -533,7 +560,7 @@ async function restartServer() {
 
 async function stopServer(chatId) {
   return runServerAction(async () => {
-    clearDelayedRestart();
+    clearDelayedServerAction();
     const server = await refreshServer();
 
     if (server.status === ONLINE_STATUS) {
@@ -574,7 +601,7 @@ function cleanConsoleLine(line) {
 function formatChatLine(line) {
   const cleanLine = cleanConsoleLine(line);
   if (!cleanLine) return null;
-  if (cleanLine.includes(RESTART_COUNTDOWN_MARKER)) return null;
+  if (cleanLine.includes(SERVER_COUNTDOWN_MARKER)) return null;
 
   const presence = formatPlayerPresence(cleanLine);
   if (presence) return presence;
@@ -761,7 +788,15 @@ async function handleCommand(update) {
           await sendMessage(message.chat.id, "Использование: /delayed_restart <секунды>. Укажи целое число; 0 отменяет таймер.");
           break;
         }
-        await sendMessage(message.chat.id, await delayedRestart(Number(args[0]), message.chat.id));
+        await sendMessage(message.chat.id, await delayedServerAction("restart", Number(args[0]), message.chat.id));
+        break;
+      }
+      case "/delayed_stop": {
+        if (args.length !== 1 || !/^\d+$/.test(args[0])) {
+          await sendMessage(message.chat.id, "Использование: /delayed_stop <секунды>. Укажи целое число; 0 отменяет таймер.");
+          break;
+        }
+        await sendMessage(message.chat.id, await delayedServerAction("stop", Number(args[0]), message.chat.id));
         break;
       }
       case "/server_stop":
