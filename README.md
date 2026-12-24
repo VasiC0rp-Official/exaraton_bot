@@ -7,6 +7,7 @@ Telegram bot for managing one exaroton Minecraft server.
 - `/status` — server status and players
 - `/server_start` — start the server
 - `/server_restart` — restart the server
+- `/delayed_restart <seconds>` — announce a countdown in Minecraft, then restart the server; `/delayed_restart 0` cancels it
 - `/server_stop` — stop the server
 - `/players` — show online players
 - `/credits` — check the remaining exaroton credits
@@ -20,7 +21,9 @@ Telegram bot for managing one exaroton Minecraft server.
 
 In private chats, IDs in `ALLOWED_TELEGRAM_IDS` can use all bot commands. Other private users are denied access. In groups and supergroups, every participant can use only `/status`, `/credits`, `/chat`, `/chat_on`, and `/chat_off`; administrative commands and Minecraft console commands are denied there, even for the owner.
 
-`/chat_on` subscribes to exaroton's console WebSocket and batches player messages plus messages in the `[Server] ...` format before sending them to Telegram. `/chat` reads those messages from the server log; other system messages remain available through `/logs`. The live subscription is kept in memory and must be enabled again after a Render restart.
+`/chat_on` subscribes to exaroton's console WebSocket and batches player messages, `[Server] ...` messages, and Minecraft join/leave notices before sending them to Telegram. `/chat` reads those messages from the server log; other system messages remain available through `/logs`. The live subscription is kept in memory and must be enabled again after a Render restart.
+
+`/delayed_restart <seconds>` is available only to allowed owners in private chats. It announces the start and selected countdown milestones in Minecraft, then requests an exaroton restart. Bot countdown announcements carry an internal marker and are filtered from `/chat` and `/chat_on`, so they do not flood Telegram. `/delayed_restart 0` cancels the pending timer. The timer is held in process memory, so a Render process restart cancels it.
 
 `ALLOWED_TELEGRAM_IDS` is a comma-separated list of Telegram user IDs allowed to use the bot in private chats. For example, `1534687734,987654321` allows both users; spaces around commas are ignored. The value must contain at least one ID.
 
