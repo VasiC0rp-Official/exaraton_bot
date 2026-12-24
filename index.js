@@ -89,7 +89,9 @@ let stopRequestVersion = 0;
 let lastStartRequestAt = 0;
 let delayedRestartSchedule = null;
 
-const liveChatSubscribers = new Set();
+// Groups listed in the environment start with the regular live chat enabled.
+const liveChatSubscribers = new Set(configuredGroupChatIds);
+let consoleSubscriptionNeedsRefresh = true;
 let liveChatBuffer = [];
 let liveChatFlushTimer = null;
 
@@ -105,7 +107,7 @@ const helpText = [
   "/logs — последние строки лога",
   "/chat — последние сообщения игроков и сервера",
   "/chat_on — включить поток сообщений игроков и сервера",
-  "/chat_off — выключить поток сообщений игроков и сервера",
+  "/chat_off — выключить обычный поток (входы/выходы игроков останутся)",
   "/<команда> [аргументы] — выполнить команду Minecraft, например /say hello",
   "/command <команда> — старый формат команды Minecraft",
   "/help — показать эту справку"
@@ -188,6 +190,27 @@ function notificationChatIds() {
     ...configuredGroupChatIds,
     ...discoveredGroupChatIds
   ]);
+}
+
+function groupChatIds() {
+  return new Set([...configuredGroupChatIds, ...discoveredGroupChatIds]);
+}
+
+function consoleSubscriptionWanted() {
+  return liveChatSubscribers.size > 0 || groupChatIds().size > 0;
+}
+
+function ensureConsoleSubscription(reason, force = false) {
+  if (!consoleSubscriptionWanted() || (!consoleSubscriptionNeedsRefresh && !force)) return;
+
+  try {
+    minecraftServer.subscribe("console");
+    consoleSubscriptionNeedsRefresh = false;
+    console.log(`exaroton console subscription requested (${reason})`);
+  } catch (error) {
+    consoleSubscriptionNeedsRefresh = true;
+    console.error(`exaroton console subscription failed (${reason}):`, error);
+  }
 }
 
 function displayStatus(status) {
@@ -277,6 +300,9 @@ function attachStatusWatcher(initialStatus) {
 
       lastStatus = currentStatus;
       hasStatusBaseline = true;
+
+      // A status event is also emitted as the websocket becomes active again.
+      ensureConsoleSubscription("status event", justBecameOnline);
 
       if (justBecameOnline) {
         await broadcastToAllowedUsers("Сервер запущен.");
@@ -507,11 +533,8 @@ function formatChatLine(line) {
   if (!cleanLine) return null;
   if (cleanLine.includes(RESTART_COUNTDOWN_MARKER)) return null;
 
-  const joinedMatch = cleanLine.match(/(?:^|\]\s*)([A-Za-z0-9_]{1,16}) joined the game\s*$/i);
-  if (joinedMatch) return `🚪 ${joinedMatch[1]} присоединился к игре`;
-
-  const leftMatch = cleanLine.match(/(?:^|\]\s*)([A-Za-z0-9_]{1,16}) left the game\s*$/i);
-  if (leftMatch) return `🚪 ${leftMatch[1]} покинул игру`;
+  const presence = formatPlayerPresence(cleanLine);
+  if (presence) return presence;
 
   // В логах Minecraft сообщения игроков имеют формат "<имя> текст".
   const playerMatch = cleanLine.match(/<([^<>]+)>\s+(.+)$/);
@@ -522,6 +545,17 @@ function formatChatLine(line) {
   // Серверные сообщения могут иметь префикс вроде "[Not Secure] ".
   const serverMatch = cleanLine.match(/\[Server\]\s*(.+)$/);
   return serverMatch ? `📢 Server: ${serverMatch[1]}` : null;
+}
+
+function formatPlayerPresence(line) {
+  const cleanLine = cleanConsoleLine(line);
+  const joinedMatch = cleanLine.match(/(?:^|\]\s*)([A-Za-z0-9_]{1,16}) joined the game\s*$/i);
+  if (joinedMatch) return `🚪 ${joinedMatch[1]} присоединился к игре`;
+
+  const leftMatch = cleanLine.match(/(?:^|\]\s*)([A-Za-z0-9_]{1,16}) left the game\s*$/i);
+  if (leftMatch) return `🚪 ${leftMatch[1]} покинул игру`;
+
+  return null;
 }
 
 async function chatRecentText() {
@@ -548,9 +582,25 @@ async function flushLiveChat() {
 }
 
 function queueLiveConsoleLine(data) {
-  if (liveChatSubscribers.size === 0) return;
+  const line = data?.line ?? data?.rawLine;
+  const presence = formatPlayerPresence(line);
+  if (presence) {
+    const groupIds = [...groupChatIds()];
+    if (groupIds.length > 0) {
+      void Promise.allSettled(groupIds.map((chatId) => sendMessage(chatId, presence)))
+        .then((results) => {
+          for (const result of results) {
+            if (result.status === "rejected") {
+              console.error("Player presence notification failed:", result.reason);
+            }
+          }
+        });
+    }
+    return;
+  }
 
-  const formatted = formatChatLine(data?.line ?? data?.rawLine);
+  if (liveChatSubscribers.size === 0) return;
+  const formatted = formatChatLine(line);
   if (!formatted) return;
 
   liveChatBuffer.push(formatted);
@@ -568,15 +618,18 @@ async function setLiveChat(chatId, enabled) {
       return `Живой чат можно включить только когда сервер онлайн. Сейчас: ${displayStatus(server.status)}.`;
     }
 
-    const wasEmpty = liveChatSubscribers.size === 0;
     liveChatSubscribers.add(chatId);
-    if (wasEmpty) await minecraftServer.subscribe("console");
+    ensureConsoleSubscription("/chat_on");
     return "Живой чат включён. Новые сообщения игроков и сервера будут приходить сюда. Выключить: /chat_off";
   }
 
   const wasSubscribed = liveChatSubscribers.delete(chatId);
-  if (wasSubscribed && liveChatSubscribers.size === 0) {
+  if (wasSubscribed && consoleSubscriptionWanted()) {
+    return "Обычный поток чата выключен. Уведомления о входе и выходе игроков продолжают приходить в группу.";
+  }
+  if (wasSubscribed && !consoleSubscriptionWanted()) {
     await minecraftServer.unsubscribe("console");
+    consoleSubscriptionNeedsRefresh = true;
   }
   return "Живой чат выключен.";
 }
@@ -597,6 +650,7 @@ async function handleCommand(update) {
 
   if (isGroup) {
     discoveredGroupChatIds.add(chatId);
+    ensureConsoleSubscription("group chat discovered");
     console.log(`Telegram group message from chat ${chatId}`);
 
     if (!groupCommands.has(normalizedCommand)) {
@@ -709,11 +763,21 @@ function handleMyChatMember(update) {
   const chatId = String(chat.id);
   if (isMember) {
     discoveredGroupChatIds.add(chatId);
+    ensureConsoleSubscription("bot added to group");
     console.log(
       `Bot added to Telegram group ${chatId}; add this ID to TELEGRAM_GROUP_CHAT_IDS to keep notifications after restarts.`
     );
   } else {
     discoveredGroupChatIds.delete(chatId);
+    if (!configuredGroupChatIds.has(chatId)) liveChatSubscribers.delete(chatId);
+    if (!consoleSubscriptionWanted()) {
+      try {
+        minecraftServer.unsubscribe("console");
+        consoleSubscriptionNeedsRefresh = true;
+      } catch (error) {
+        console.error("exaroton console unsubscribe failed after group removal:", error);
+      }
+    }
     console.log(`Bot removed from Telegram group ${chatId}; group notifications disabled.`);
   }
 }
@@ -840,6 +904,7 @@ server.listen(Number(PORT), "0.0.0.0", async () => {
   const exarotonWebsocket = minecraftServer.getWebsocketClient();
   exarotonWebsocket.reconnectTimeout = 15_000;
   exarotonWebsocket.on("error", (error) => {
+    consoleSubscriptionNeedsRefresh = true;
     console.error("exaroton WebSocket error; automatic reconnect is enabled:", error.message);
   });
 
@@ -860,6 +925,7 @@ server.listen(Number(PORT), "0.0.0.0", async () => {
   attachStatusWatcher(initialStatus);
   try {
     minecraftServer.subscribe();
+    ensureConsoleSubscription("process startup");
     const initialDescription = Number.isInteger(initialStatus)
       ? displayStatus(initialStatus)
       : "waiting for first status event";

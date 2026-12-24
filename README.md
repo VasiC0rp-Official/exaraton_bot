@@ -21,13 +21,13 @@ Telegram bot for managing one exaroton Minecraft server.
 
 In private chats, IDs in `ALLOWED_TELEGRAM_IDS` can use all bot commands. Other private users are denied access. In groups and supergroups, every participant can use only `/status`, `/credits`, `/chat`, `/chat_on`, and `/chat_off`; administrative commands and Minecraft console commands are denied there, even for the owner.
 
-`/chat_on` subscribes to exaroton's console WebSocket and batches player messages, `[Server] ...` messages, and Minecraft join/leave notices before sending them to Telegram. `/chat` reads those messages from the server log; other system messages remain available through `/logs`. The live subscription is kept in memory and must be enabled again after a Render restart.
+Groups listed in `TELEGRAM_GROUP_CHAT_IDS` start with regular live chat enabled after every process start. `/chat_on` and `/chat_off` toggle regular player and `[Server] ...` messages for the current process. Join and leave notices are always sent to configured and currently discovered groups, including while `/chat_off` is active. `/chat` reads player messages, server messages, and join/leave notices from the server log; other system messages remain available through `/logs`. A `/chat_off` choice is not persistent across a Render restart: configured groups are enabled again on the next start.
 
 `/delayed_restart <seconds>` is available only to allowed owners in private chats. It announces the start and selected countdown milestones in Minecraft, then requests an exaroton restart. Bot countdown announcements carry an internal marker and are filtered from `/chat` and `/chat_on`, so they do not flood Telegram. `/delayed_restart 0` cancels the pending timer. The timer is held in process memory, so a Render process restart cancels it.
 
 `ALLOWED_TELEGRAM_IDS` is a comma-separated list of Telegram user IDs allowed to use the bot in private chats. For example, `1534687734,987654321` allows both users; spaces around commas are ignored. The value must contain at least one ID.
 
-`TELEGRAM_GROUP_CHAT_IDS` is an optional comma-separated list of group or supergroup chat IDs that should receive server-start notifications. When the bot is added to a group, it logs that group's chat ID and immediately includes it for notifications in memory. Add the ID to this variable in Render to keep notifications enabled after service restarts; Render's free service does not provide persistent local storage.
+`TELEGRAM_GROUP_CHAT_IDS` is an optional comma-separated list of group or supergroup chat IDs that should receive server-start notifications, always-on join/leave notices, and regular live chat enabled at process startup. When the bot is added to a group, it logs that group's chat ID and immediately includes it for notifications and console subscription in memory. Add the ID to this variable in Render to keep these behaviors after service restarts; Render's free service does not provide persistent local storage.
 
 ## Server status notifications
 
